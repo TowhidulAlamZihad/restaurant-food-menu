@@ -1,22 +1,23 @@
-/* Digital Restaurant Menu - website
+/* Table Menu - digital restaurant menu website
  *
- * Two ways to run (the page picks automatically):
- *   LIVE mode : opened through the Java server (http://localhost:8080). Data is stored on the server.
- *   DEMO mode : index.html double-clicked. Data lives in this browser (localStorage), so you can
- *               preview everything. Open a Table page and the Kitchen page in two tabs to see
- *               orders arrive.
+ * The page picks its data source automatically:
+ *   1. Java server  : opened through the Java program (http://localhost:8080)
+ *   2. Firebase     : js/config.js has apiKey + databaseURL  -> orders are shared between ALL devices
+ *   3. This browser : no database configured (testing on one device only)
  */
 (function () {
   'use strict';
 
-  /* ===================== settings you can change ===================== */
-  const CURRENCY = '$';
-  const TABLE_COUNT = 12;
-  /* ==================================================================== */
+  /* ------------------------------ settings ------------------------------ */
+  const CFG = window.RESTAURANT_CONFIG || {};
+  const FB = CFG.firebase || {};
+  const NAME = CFG.name || 'Table Menu';
+  const CURRENCY = CFG.currency || '$';
+  const TABLE_COUNT = CFG.tables || 12;
 
   const FLOW = ['NEW', 'COOKING', 'READY', 'SERVED'];
   const STATUS_LABEL = { NEW: 'Received', COOKING: 'Cooking', READY: 'Ready to serve', SERVED: 'Served', CANCELLED: 'Cancelled' };
-  const DEMO_USERS = { manager: { pass: 'manager123', role: 'manager' }, cook: { pass: 'cook123', role: 'cook' } };
+  const LOCAL_USERS = { manager: { pass: 'manager123', role: 'manager' }, cook: { pass: 'cook123', role: 'cook' } };
   const SEED = [
     ['m1', 'Crispy Calamari', 'Starters', 8.5, '🦑', 'Lightly fried squid rings with lemon aioli.'],
     ['m2', 'Tomato Bruschetta', 'Starters', 6, '🍅', 'Grilled bread, ripe tomato, basil and olive oil.'],
@@ -31,13 +32,13 @@
     ['m11', 'Fresh Lemonade', 'Drinks', 3.5, '🍋', 'Squeezed to order, with mint.'],
     ['m12', 'Iced Coffee', 'Drinks', 4, '☕', 'Cold-brewed coffee over ice.'],
     ['m13', 'Mango Smoothie', 'Drinks', 5, '🥭', 'Ripe mango blended with yoghurt.']
-  ].map(a => ({ id: a[0], name: a[1], category: a[2], price: a[3], icon: a[4], description: a[5], available: true }));
+  ].map((a, i) => ({ id: a[0], name: a[1], category: a[2], price: a[3], icon: a[4], description: a[5], image: '', available: true, sort: i + 1 }));
 
   /* ---------------------------- small helpers ---------------------------- */
   const $ = (s, el) => (el || document).querySelector(s);
-  const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const money = n => CURRENCY + Number(n).toFixed(2);
+  const shortId = id => (typeof id === 'number' ? String(id) : String(id).slice(-4).toUpperCase());
   const ago = ts => {
     const m = Math.floor((Date.now() - ts) / 60000);
     if (m < 1) return 'just now';
@@ -51,9 +52,9 @@
     $('#toasts').appendChild(t);
     setTimeout(() => t.remove(), big ? 7000 : 3800);
   }
-  /* Shrinks a chosen picture to max 640 px and converts it to JPEG (small, fast, safe to store). */
+  /* Shrinks a chosen picture to max 560 px and converts it to JPEG (small, fast, safe to store). */
   function fileToJpeg(file, maxSide) {
-    maxSide = maxSide || 640;
+    maxSide = maxSide || 560;
     return new Promise(function (resolve, reject) {
       if (!file || file.type.indexOf('image/') !== 0) return reject(new Error('Please choose an image file (JPG, PNG or WebP).'));
       const url = URL.createObjectURL(file);
@@ -65,10 +66,10 @@
         const c = document.createElement('canvas');
         c.width = w; c.height = h;
         const ctx = c.getContext('2d');
-        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);   // PNG transparency becomes white
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);
         ctx.drawImage(img, 0, 0, w, h);
         let q = 0.85, out = c.toDataURL('image/jpeg', q);
-        while (out.length > 300000 && q > 0.45) { q -= 0.1; out = c.toDataURL('image/jpeg', q); }
+        while (out.length > 150000 && q > 0.45) { q -= 0.1; out = c.toDataURL('image/jpeg', q); }
         if (out.length > 380000) return reject(new Error('This photo is still too big after shrinking. Please choose a smaller picture.'));
         resolve(out);
       };
@@ -93,144 +94,294 @@
   }
 
   /* ===================================================================== */
-  /*  DATA LAYER  - same functions for LIVE (Java server) and DEMO mode     */
+  /*  DATA LAYER: Java server, Firebase (shared online) or this browser     */
   /* ===================================================================== */
   const Data = (function () {
-    let live = false;
+    let mode = 'local';
     let session = null;
-    let stream = null;
+    let stream = null, streamTimer = null;
     const listeners = new Set();
+    const fire = () => listeners.forEach(f => { try { f(); } catch (e) { console.error(e); } });
+    const saveSession = () => { if (session) sessionStorage.setItem('rm_session', JSON.stringify(session)); else sessionStorage.removeItem('rm_session'); };
+    const sortMenu = list => list.slice().sort((a, b) => (a.sort || 0) - (b.sort || 0));
     const LS = {
       get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
       set(k, v) {
         try { localStorage.setItem(k, JSON.stringify(v)); }
-        catch (e) { throw new Error('Browser storage is full. Remove some photos or use smaller pictures (the Java server has no such limit).'); }
+        catch (e) { throw new Error('Browser storage is full. Remove some photos or use smaller pictures.'); }
       }
     };
-    const fire = () => listeners.forEach(f => { try { f(); } catch (e) { console.error(e); } });
+    function closeStream() { clearTimeout(streamTimer); if (stream) { stream.close(); stream = null; } }
 
-    async function request(method, url, body) {
-      const headers = { 'Content-Type': 'application/json' };
-      if (session && session.token) headers.Authorization = 'Bearer ' + session.token;
-      const res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store' });
-      let data = {};
-      try { data = await res.json(); } catch (e) { /* empty */ }
+    /* ---------------------------- 1. Java server ---------------------------- */
+    const java = {
+      async request(method, url, body) {
+        const headers = { 'Content-Type': 'application/json' };
+        if (session && session.token) headers.Authorization = 'Bearer ' + session.token;
+        const res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store' });
+        let data = {};
+        try { data = await res.json(); } catch (e) { /* empty */ }
+        if (!res.ok) {
+          if (res.status === 401 && session) { session = null; saveSession(); }
+          throw new Error(data.error || 'Request failed (' + res.status + ')');
+        }
+        return data;
+      },
+      async login(u, p) { const r = await this.request('POST', '/api/login', { username: u, password: p }); return { token: r.token, username: r.username, role: r.role }; },
+      async logout() { try { await this.request('POST', '/api/logout'); } catch (e) { /* ignore */ } },
+      validate() { return this.request('GET', '/api/me'); },
+      menu() { return this.request('GET', '/api/menu'); },
+      saveItem(item) { return item.id ? this.request('PUT', '/api/menu/' + encodeURIComponent(item.id), item) : this.request('POST', '/api/menu', item); },
+      deleteItem(id) { return this.request('DELETE', '/api/menu/' + encodeURIComponent(id)); },
+      placeOrder(table, cart, note) { return this.request('POST', '/api/orders', { table, items: Object.keys(cart).map(id => ({ id, qty: cart[id] })), note }); },
+      orders() { return this.request('GET', '/api/orders'); },
+      tableOrders(t) { return this.request('GET', '/api/orders/table/' + t); },
+      setStatus(id, s) { return this.request('PUT', '/api/orders/' + id + '/status', { status: s }); },
+      openStream() {
+        if (stream || !session) return;
+        stream = new EventSource('/api/events?token=' + encodeURIComponent(session.token));
+        ['order', 'status', 'menu'].forEach(n => stream.addEventListener(n, fire));
+      }
+    };
+
+    /* ------------------- 2. Firebase Realtime Database (REST) ------------------- */
+    const DB = String(FB.databaseURL || '').replace(/\/+$/, '');
+    const KEY = encodeURIComponent(FB.apiKey || '');
+
+    async function fbToken() {
+      if (!session || !session.idToken) return null;
+      if (Date.now() > session.expiresAt - 60000) {
+        const r = await fetch('https://securetoken.googleapis.com/v1/token?key=' + KEY, {
+          method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(session.refreshToken)
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) { session = null; saveSession(); throw new Error('Your login expired. Please log in again.'); }
+        session.idToken = j.id_token; session.refreshToken = j.refresh_token;
+        session.expiresAt = Date.now() + Number(j.expires_in) * 1000;
+        saveSession();
+      }
+      return session.idToken;
+    }
+    async function fbCall(method, path, body, query, authed) {
+      const params = [];
+      if (authed !== false) { const t = await fbToken(); if (t) params.push('auth=' + encodeURIComponent(t)); }
+      if (query) params.push(query);
+      const url = DB + '/' + path + '.json' + (params.length ? '?' + params.join('&') : '');
+      const res = await fetch(url, {
+        method, cache: 'no-store',
+        headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined
+      });
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        if (res.status === 401 && session) { session = null; sessionStorage.removeItem('rm_session'); }
-        throw new Error(data.error || 'Request failed (' + res.status + ')');
+        if (res.status === 401 || res.status === 403) throw new Error(session ? 'Not allowed. Please log in again.' : 'The database refused this request. Check the database rules (see the README).');
+        throw new Error((data && data.error) || 'Database error (' + res.status + ')');
       }
       return data;
     }
+    const fbOrder = (id, o) => o ? {
+      id, table: o.table, items: Array.isArray(o.items) ? o.items : Object.keys(o.items || {}).map(k => o.items[k]),
+      note: o.note || '', status: o.status || 'NEW', total: o.total || 0, createdAt: o.createdAt || Date.now()
+    } : null;
 
-    function openStream() {
-      if (!live || !session || stream) return;
-      stream = new EventSource('/api/events?token=' + encodeURIComponent(session.token));
-      ['order', 'status', 'menu'].forEach(n => stream.addEventListener(n, fire));
-    }
-    function closeStream() { if (stream) { stream.close(); stream = null; } }
-
-    /* ---- DEMO storage helpers ---- */
-    const demoMenu = () => { let m = LS.get('rm_menu', null); if (!m) { m = SEED; LS.set('rm_menu', m); } return m; };
-    const demoOrders = () => LS.get('rm_orders', []);
-
-    return {
-      get live() { return live; },
-      get session() { return session; },
-      onChange(f) { listeners.add(f); return () => listeners.delete(f); },
-
-      async init() {
-        if (location.protocol.indexOf('http') === 0) {
-          try {
-            const r = await fetch('/api/ping', { cache: 'no-store' });
-            const j = await r.json();
-            live = r.ok && j.ok === true;
-          } catch (e) { live = false; }
-        }
-        try { session = JSON.parse(sessionStorage.getItem('rm_session') || 'null'); } catch (e) { session = null; }
-        if (live && session) {
-          try { await request('GET', '/api/me'); } catch (e) { session = null; sessionStorage.removeItem('rm_session'); }
-        }
-        openStream();
-        // other tabs of the same browser (demo mode) change localStorage -> refresh this tab
-        window.addEventListener('storage', e => { if (!live && e.key && e.key.indexOf('rm_') === 0) fire(); });
-      },
-
+    const firebase = {
       async login(username, password) {
-        username = (username || '').trim().toLowerCase();
-        if (live) {
-          const r = await request('POST', '/api/login', { username, password });
-          session = { token: r.token, username: r.username, role: r.role };
-        } else {
-          const u = DEMO_USERS[username];
-          if (!u || u.pass !== password) throw new Error('Wrong username or password');
-          session = { token: 'demo', username, role: u.role };
+        const email = username.indexOf('@') >= 0 ? username : username + '@restaurant.local';
+        const res = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' + KEY, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password, returnSecureToken: true })
+        });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const m = (j.error && j.error.message) || '';
+          if (/INVALID_LOGIN|EMAIL_NOT_FOUND|INVALID_PASSWORD|INVALID_EMAIL|MISSING_PASSWORD|MISSING_EMAIL/.test(m)) throw new Error('Wrong username or password');
+          if (/TOO_MANY/.test(m)) throw new Error('Too many attempts. Please try again later.');
+          if (/API_KEY/.test(m)) throw new Error('The Firebase API key in js/config.js is not valid.');
+          if (/OPERATION_NOT_ALLOWED/.test(m)) throw new Error('Email/Password sign-in is not switched on in Firebase.');
+          throw new Error('Login failed' + (m ? ' (' + m + ')' : ''));
         }
-        sessionStorage.setItem('rm_session', JSON.stringify(session));
-        openStream();
-        return session;
+        const uname = username.split('@')[0].toLowerCase();
+        return { username: uname, role: uname === 'manager' ? 'manager' : 'cook', idToken: j.idToken, refreshToken: j.refreshToken, expiresAt: Date.now() + Number(j.expiresIn) * 1000 };
       },
-      async logout() {
-        if (live && session) { try { await request('POST', '/api/logout'); } catch (e) { /* ignore */ } }
-        session = null; sessionStorage.removeItem('rm_session'); closeStream();
+      async menu() {
+        const d = await fbCall('GET', 'menu', undefined, null, false);
+        return sortMenu(Object.keys(d || {}).map(id => Object.assign({ description: '', icon: '🍽️', image: '', available: true }, d[id], { id })));
       },
-
-      async menu() { return live ? request('GET', '/api/menu') : demoMenu(); },
-
       async saveItem(item) {
-        if (live) {
-          const r = item.id ? await request('PUT', '/api/menu/' + encodeURIComponent(item.id), item) : await request('POST', '/api/menu', item);
-          fire(); return r;
-        }
-        const m = demoMenu();
-        delete item.imageData; delete item.removeImage;   // live-mode helpers, not part of the stored dish
+        const id = item.id || 'm' + Date.now();
+        const body = {
+          name: item.name, category: item.category, price: item.price, icon: item.icon || '🍽️',
+          description: item.description || '', available: item.available !== false, image: item.image || '', sort: item.sort || Date.now()
+        };
+        await fbCall('PUT', 'menu/' + encodeURIComponent(id), body);
+        return Object.assign({ id }, body);
+      },
+      async deleteItem(id) { await fbCall('DELETE', 'menu/' + encodeURIComponent(id)); },
+      async seedMenu() {
+        const o = {};
+        SEED.forEach(it => { o[it.id] = { name: it.name, category: it.category, price: it.price, icon: it.icon, description: it.description, available: true, image: '', sort: it.sort }; });
+        await fbCall('PUT', 'menu', o);
+      },
+      async placeOrder(table, cart, note) {
+        const menu = await this.menu();
+        const lines = Object.keys(cart).map(id => {
+          const it = menu.find(m => m.id === id);
+          if (!it) throw new Error('An item is no longer on the menu');
+          if (!it.available) throw new Error(it.name + ' is sold out');
+          return { menuId: it.id, name: it.name, price: it.price, qty: cart[id] };
+        });
+        if (!lines.length) throw new Error('Choose at least one item');
+        const total = Math.round(lines.reduce((s, l) => s + l.price * l.qty, 0) * 100) / 100;
+        const clean = (note || '').slice(0, 200);
+        const r = await fbCall('POST', 'orders', { table, items: lines, note: clean, status: 'NEW', total, createdAt: { '.sv': 'timestamp' } });
+        const mine = LS.get('rm_my_' + table, []); mine.push(r.name); LS.set('rm_my_' + table, mine.slice(-8));
+        return { id: r.name, table, items: lines, note: clean, status: 'NEW', total, createdAt: Date.now() };
+      },
+      async orders() {
+        const since = Date.now() - 24 * 3600e3;
+        const d = await fbCall('GET', 'orders', undefined, 'orderBy=' + encodeURIComponent('"createdAt"') + '&startAt=' + since);
+        return Object.keys(d || {}).map(id => fbOrder(id, d[id])).filter(Boolean).sort((a, b) => a.createdAt - b.createdAt);
+      },
+      async tableOrders(table) {
+        const ids = LS.get('rm_my_' + table, []);
+        const list = await Promise.all(ids.map(id => fbCall('GET', 'orders/' + encodeURIComponent(id), undefined, null, false).then(o => fbOrder(id, o)).catch(() => null)));
+        return list.filter(o => o && Date.now() - o.createdAt < 12 * 3600e3);
+      },
+      async setStatus(id, status) { await fbCall('PATCH', 'orders/' + encodeURIComponent(id), { status }); },
+      async openStream() {
+        if (stream || !session) return;
+        let t;
+        try { t = await fbToken(); } catch (e) { return; }
+        if (!t || stream) return;
+        const reopen = () => { closeStream(); streamTimer = setTimeout(() => firebase.openStream(), 3000); };
+        stream = new EventSource(DB + '/orders.json?auth=' + encodeURIComponent(t));
+        stream.addEventListener('put', fire);
+        stream.addEventListener('patch', fire);
+        stream.addEventListener('auth_revoked', reopen);
+        stream.onerror = reopen;
+      }
+    };
+
+    /* ------------------------ 3. this browser only ------------------------ */
+    const localMenu = () => { let m = LS.get('rm_menu', null); if (!m) { m = SEED; LS.set('rm_menu', m); } return m; };
+    const localOrders = () => LS.get('rm_orders', []);
+    const local = {
+      async login(u, p) {
+        const x = LOCAL_USERS[u];
+        if (!x || x.pass !== p) throw new Error('Wrong username or password');
+        return { token: 'local', username: u, role: x.role };
+      },
+      async menu() { return sortMenu(localMenu()); },
+      async saveItem(item) {
+        const m = localMenu();
+        delete item.imageData; delete item.removeImage;
         if (item.id) {
           const i = m.findIndex(x => x.id === item.id);
           if (i < 0) throw new Error('Item not found');
           m[i] = item;
-        } else {
-          item.id = 'm' + Date.now();
-          m.push(item);
-        }
-        LS.set('rm_menu', m); fire(); return item;
+        } else { item.id = 'm' + Date.now(); item.sort = Date.now(); m.push(item); }
+        LS.set('rm_menu', m); return item;
       },
-      async deleteItem(id) {
-        if (live) { await request('DELETE', '/api/menu/' + encodeURIComponent(id)); fire(); return; }
-        LS.set('rm_menu', demoMenu().filter(x => x.id !== id)); fire();
-      },
-
+      async deleteItem(id) { LS.set('rm_menu', localMenu().filter(x => x.id !== id)); },
       async placeOrder(table, cart, note) {
-        const items = Object.keys(cart).map(id => ({ id, qty: cart[id] }));
-        if (live) { const r = await request('POST', '/api/orders', { table, items, note }); fire(); return r; }
-        const menu = demoMenu();
-        const lines = items.map(x => {
-          const it = menu.find(m => m.id === x.id);
+        const menu = localMenu();
+        const lines = Object.keys(cart).map(id => {
+          const it = menu.find(m => m.id === id);
           if (!it) throw new Error('An item is no longer on the menu');
           if (!it.available) throw new Error(it.name + ' is sold out');
-          return { menuId: it.id, name: it.name, price: it.price, qty: x.qty };
+          return { menuId: it.id, name: it.name, price: it.price, qty: cart[id] };
         });
         if (!lines.length) throw new Error('Choose at least one item');
-        const id = LS.get('rm_next', 1);
-        LS.set('rm_next', id + 1);
-        const order = {
-          id, table, items: lines, note: (note || '').slice(0, 200), status: 'NEW', createdAt: Date.now(),
-          total: Math.round(lines.reduce((s, l) => s + l.price * l.qty, 0) * 100) / 100
-        };
-        const all = demoOrders(); all.push(order); LS.set('rm_orders', all); fire();
+        const id = LS.get('rm_next', 1); LS.set('rm_next', id + 1);
+        const order = { id, table, items: lines, note: (note || '').slice(0, 200), status: 'NEW', createdAt: Date.now(),
+          total: Math.round(lines.reduce((s, l) => s + l.price * l.qty, 0) * 100) / 100 };
+        const all = localOrders(); all.push(order); LS.set('rm_orders', all);
         return order;
       },
-      async orders() { return live ? request('GET', '/api/orders') : demoOrders(); },
-      async tableOrders(table) {
-        if (live) return request('GET', '/api/orders/table/' + table);
-        return demoOrders().filter(o => o.table === table && Date.now() - o.createdAt < 12 * 3600e3);
+      async orders() { return localOrders(); },
+      async tableOrders(t) { return localOrders().filter(o => o.table === t && Date.now() - o.createdAt < 12 * 3600e3); },
+      async setStatus(id, status) { const all = localOrders(); const o = all.find(x => x.id === id); if (o) { o.status = status; LS.set('rm_orders', all); } }
+    };
+
+    const BACKENDS = { java, firebase, local };
+    const be = () => BACKENDS[mode];
+
+    return {
+      get mode() { return mode; },
+      get session() { return session; },
+      onChange(f) { listeners.add(f); return () => listeners.delete(f); },
+
+      async init() {
+        mode = 'local';
+        if (location.protocol.indexOf('http') === 0) {
+          try {
+            const r = await fetch('/api/ping', { cache: 'no-store' });
+            const j = await r.json();
+            if (r.ok && j.ok === true) mode = 'java';
+          } catch (e) { /* not the Java server */ }
+        }
+        if (mode === 'local' && FB.apiKey && FB.databaseURL) mode = 'firebase';
+        try { session = JSON.parse(sessionStorage.getItem('rm_session') || 'null'); } catch (e) { session = null; }
+        if (session && session.mode !== mode) session = null;
+        if (mode === 'java' && session) { try { await java.validate(); } catch (e) { session = null; saveSession(); } }
+        if (session && be().openStream) be().openStream();
+        window.addEventListener('storage', e => { if (mode === 'local' && e.key && e.key.indexOf('rm_') === 0) fire(); });
       },
-      async setStatus(id, status) {
-        if (live) { await request('PUT', '/api/orders/' + id + '/status', { status }); fire(); return; }
-        const all = demoOrders(); const o = all.find(x => x.id === id);
-        if (o) { o.status = status; LS.set('rm_orders', all); fire(); }
+      async login(username, password) {
+        const s = await be().login((username || '').trim().toLowerCase(), password);
+        s.mode = mode; session = s; saveSession();
+        if (be().openStream) be().openStream();
+        return session;
       },
-      resetDemo() { ['rm_menu', 'rm_orders', 'rm_next'].forEach(k => localStorage.removeItem(k)); fire(); }
+      async logout() {
+        if (be().logout) await be().logout();
+        session = null; saveSession(); closeStream();
+      },
+      menu: () => be().menu(),
+      saveItem: async item => { const r = await be().saveItem(item); fire(); return r; },
+      deleteItem: async id => { await be().deleteItem(id); fire(); },
+      placeOrder: async (t, c, n) => { const r = await be().placeOrder(t, c, n); fire(); return r; },
+      orders: () => be().orders(),
+      tableOrders: t => be().tableOrders(t),
+      setStatus: async (id, s) => { await be().setStatus(id, s); fire(); },
+      canSeed: () => mode === 'firebase',
+      seedMenu: async () => { await be().seedMenu(); fire(); },
+      resetLocal() { ['rm_menu', 'rm_orders', 'rm_next'].forEach(k => localStorage.removeItem(k)); fire(); }
     };
   })();
+
+  /* ===================================================================== */
+  /*  PICTURES: restaurant tables and plate (inline SVG)                    */
+  /* ===================================================================== */
+  const shapeFor = n => ['round', 'square', 'long'][(n - 1) % 3];
+  function tableSvg(n, chair) {
+    const wood = '#c79a63', dark = '#8d6738';
+    chair = chair || '#35574a';
+    let s = '<svg viewBox="0 0 120 120" aria-hidden="true" focusable="false">';
+    const shape = shapeFor(n);
+    if (shape === 'round') {
+      [[60, 16], [60, 104], [16, 60], [104, 60]].forEach(p => { s += '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="11" fill="' + chair + '"/>'; });
+      s += '<circle cx="60" cy="60" r="32" fill="' + wood + '" stroke="' + dark + '" stroke-width="3"/>' +
+        '<circle cx="60" cy="60" r="25" fill="none" stroke="' + dark + '" stroke-opacity=".35" stroke-width="1.5"/>';
+    } else if (shape === 'square') {
+      [[34, 9], [66, 9], [34, 97], [66, 97]].forEach(p => { s += '<rect x="' + p[0] + '" y="' + p[1] + '" width="20" height="14" rx="6" fill="' + chair + '"/>'; });
+      s += '<rect x="26" y="26" width="68" height="68" rx="10" fill="' + wood + '" stroke="' + dark + '" stroke-width="3"/>' +
+        '<rect x="33" y="33" width="54" height="54" rx="7" fill="none" stroke="' + dark + '" stroke-opacity=".35" stroke-width="1.5"/>';
+    } else {
+      [[22, 14], [52, 14], [82, 14], [22, 92], [52, 92], [82, 92]].forEach(p => { s += '<rect x="' + p[0] + '" y="' + p[1] + '" width="18" height="14" rx="6" fill="' + chair + '"/>'; });
+      s += '<rect x="14" y="32" width="92" height="56" rx="10" fill="' + wood + '" stroke="' + dark + '" stroke-width="3"/>' +
+        '<rect x="21" y="39" width="78" height="42" rx="7" fill="none" stroke="' + dark + '" stroke-opacity=".35" stroke-width="1.5"/>';
+    }
+    return s + '<text x="60" y="69" text-anchor="middle" font-family="Georgia,serif" font-size="26" font-weight="700" fill="#fff8ec" stroke="#5a3d1c" stroke-width=".7">' + n + '</text></svg>';
+  }
+  const PLATE_SVG =
+    '<svg viewBox="0 0 260 240" role="img" aria-label="A plate of pasta with fork and knife">' +
+    '<g fill="none" stroke="#eef2ea" stroke-opacity=".55" stroke-width="4" stroke-linecap="round"><path d="M108 38c-8-10 8-16 0-26"/><path d="M130 38c-8-10 8-16 0-26"/><path d="M152 38c-8-10 8-16 0-26"/></g>' +
+    '<circle cx="130" cy="140" r="92" fill="#f4eee0" stroke="#d8ccb2" stroke-width="3"/><circle cx="130" cy="140" r="68" fill="#fffdf7" stroke="#e5dcc6" stroke-width="2"/>' +
+    '<text x="130" y="162" text-anchor="middle" font-size="68">🍝</text>' +
+    '<g fill="#dfe6e0"><rect x="14" y="40" width="5" height="62" rx="2.5"/><rect x="24" y="40" width="5" height="62" rx="2.5"/><rect x="34" y="40" width="5" height="62" rx="2.5"/><rect x="14" y="92" width="25" height="16" rx="7"/><rect x="21" y="106" width="11" height="104" rx="5.5"/></g>' +
+    '<path d="M232 40c20 36 18 78 0 112h-14V44z" fill="#dfe6e0"/><rect x="218" y="148" width="14" height="62" rx="7" fill="#dfe6e0"/></svg>';
 
   /* ===================================================================== */
   /*  ROUTER + NAV                                                          */
@@ -242,16 +393,14 @@
     const s = Data.session;
     const link = (href, label, key) => '<a href="' + href + '"' + (page === key ? ' class="active"' : '') + '>' + label + '</a>';
     $('#topbar').innerHTML =
-      '<a class="brand" href="#/">Table<b>Menu</b></a>' +
+      '<a class="brand" href="#/"><span class="logo" aria-hidden="true">🍽️</span>' + esc(NAME) + '</a>' +
       '<nav class="nav" aria-label="Main">' +
       link('#/', 'Home', '') +
       (s ? link('#/kitchen', 'Kitchen', 'kitchen') + link('#/admin', 'Edit menu', 'admin') +
         '<span class="who">' + esc(s.username) + ' (' + esc(s.role) + ')</span><button class="link" id="logout">Log out</button>'
         : link('#/login', 'Staff login', 'login')) +
       '</nav>' +
-      '<span class="mode ' + (Data.live ? 'live' : 'demo') + '" title="' +
-      (Data.live ? 'Connected to the Java server' : 'Preview mode: data is saved in this browser only') + '">' +
-      (Data.live ? 'Live server' : 'Preview mode') + '</span>';
+      (Data.mode === 'local' ? '<span class="mode demo" title="No online database is set up, so orders stay on this device. See the README (Firebase setup).">Not connected</span>' : '');
     const lo = $('#logout');
     if (lo) lo.onclick = async () => { await Data.logout(); location.hash = '#/'; route(); };
   }
@@ -279,30 +428,46 @@
   /*  HOME                                                                  */
   /* ===================================================================== */
   function viewHome() {
-    let tables = '';
+    let alive = true;
+    let seats = '';
     for (let i = 1; i <= TABLE_COUNT; i++) {
-      tables += '<a class="table-btn" href="#/table/' + i + '"><span class="num">' + i + '</span><span class="lbl">Table ' + i + '</span></a>';
+      seats += '<a class="seat" href="#/table/' + i + '" aria-label="Open the menu for table ' + i + '">' + tableSvg(i) + '<span>Table ' + i + '</span></a>';
     }
     app.innerHTML =
-      '<section class="hero"><div class="menu-doodle" aria-hidden="true">🍝<br>🍋</div>' +
-      '<h1>Pick a table, order from your seat.</h1>' +
-      '<p>Every table has its own digital menu. Choose your dishes, send the order, and the kitchen sees your table number straight away.</p>' +
-      '<div class="cta"><a class="btn primary" href="#/table/5">Try Table 5</a><a class="btn" href="#/login">Staff login</a></div></section>' +
+      '<section class="hero"><div class="hero-text"><p class="eyebrow">Welcome to ' + esc(NAME) + '</p>' +
+      '<h1>Pick your table. Order from your seat.</h1>' +
+      '<p>Browse the menu on your own table’s screen, send your order in one tap, and watch it move from the kitchen to your table.</p>' +
+      '<div class="cta"><a class="btn primary" href="#tables" id="goTables">Choose your table</a><a class="btn ghost-light" href="#/login">Staff login</a></div></div>' +
+      '<div class="hero-art">' + PLATE_SVG + '</div></section>' +
 
-      (Data.live ? '' :
-        '<div class="notice"><b>Live demo.</b> Everything you do here is saved only in your own browser. ' +
-        'To try the kitchen alert: open <b>Table 5</b> in this tab and send an order, then open this page again in a second tab and log in as <code>cook</code> / <code>cook123</code> → Kitchen. ' +
-        'The Java server (see the README) gives the real multi-device version.</div>') +
+      '<h2 class="section-title" id="tables">Choose your table</h2>' +
+      '<p class="section-sub">Find your seat on the floor plan and tap it to open your menu.</p>' +
+      '<div class="floor"><div class="seats">' + seats + '</div></div>' +
 
-      '<h2 class="section-title">Choose your table</h2><p class="section-sub">In the restaurant, each table’s tablet or QR code opens its own page.</p>' +
-      '<div class="tables">' + tables + '</div>' +
+      '<div id="popularBox"></div>' +
 
       '<h2 class="section-title">How it works</h2>' +
       '<div class="howto">' +
-      '<div><h3>Customer</h3><p>Browse the menu by category, add dishes, leave a note (for example “no onions”) and send the order.</p></div>' +
-      '<div><h3>Cook</h3><p>A new order pops up on the kitchen screen with a sound and the table number. Move it from Received to Cooking to Ready.</p></div>' +
-      '<div><h3>Manager or Cook</h3><p>After logging in, add, edit, hide or remove dishes and prices. Customers never see these controls.</p></div>' +
-      '</div>';
+      '<div><span class="step-no">1</span><h3>Pick your table</h3><p>Tap your table on the floor plan to open its menu.</p></div>' +
+      '<div><span class="step-no">2</span><h3>Choose your dishes</h3><p>Add dishes, leave a note such as “no onions”, then send the order.</p></div>' +
+      '<div><span class="step-no">3</span><h3>We cook, you follow</h3><p>The kitchen sees your table number at once. You see the progress live.</p></div>' +
+      '</div>' +
+      '<footer class="footer">© ' + new Date().getFullYear() + ' ' + esc(NAME) + ' · <a href="#/login">Staff login</a></footer>';
+
+    $('#goTables').onclick = e => { e.preventDefault(); $('#tables').scrollIntoView({ behavior: 'smooth' }); };
+
+    Data.menu().then(list => {
+      if (!alive) return;
+      const avail = list.filter(m => m.available);
+      const picked = [];
+      avail.forEach(m => { if (picked.length < 4 && !picked.some(p => p.category === m.category)) picked.push(m); });
+      avail.forEach(m => { if (picked.length < 4 && picked.indexOf(m) < 0) picked.push(m); });
+      if (!picked.length) return;
+      $('#popularBox').innerHTML = '<h2 class="section-title">From our kitchen</h2><div class="popular">' +
+        picked.map(m => '<div class="pop"><div class="pic">' + (m.image ? '<img src="' + esc(m.image) + '" alt="' + esc(m.name) + '" loading="lazy">' : '<span aria-hidden="true">' + esc(m.icon) + '</span>') + '</div>' +
+          '<div class="info"><b>' + esc(m.name) + '</b><span class="price">' + money(m.price) + '</span></div></div>').join('') + '</div>';
+    }).catch(() => { /* the menu simply is not shown on the home page */ });
+    cleanup = () => { alive = false; };
   }
 
   /* ===================================================================== */
@@ -312,21 +477,21 @@
     if (Data.session) { location.hash = Data.session.role === 'cook' ? '#/kitchen' : '#/admin'; return; }
     app.innerHTML =
       '<div class="login-wrap"><div class="panel"><h1>Staff login</h1>' +
-      '<p class="section-sub">Managers and cooks can change the menu. Cooks also run the kitchen screen.</p>' +
+      '<p class="section-sub">For the restaurant’s manager and cooks.</p>' +
       '<div id="err"></div>' +
-      '<form id="f"><label class="field">Username<input name="u" autocomplete="username" required autofocus></label>' +
+      '<form id="f"><label class="field">Username<input name="u" autocomplete="username" autocapitalize="none" required autofocus></label>' +
       '<label class="field">Password<input name="p" type="password" autocomplete="current-password" required></label>' +
-      '<button class="btn primary block" type="submit">Log in</button></form>' +
-      '<div class="notice">Demo accounts: <code>manager</code> / <code>manager123</code> &nbsp; <code>cook</code> / <code>cook123</code><br>Change these before using the system in a real restaurant.</div>' +
-      '</div></div>';
+      '<button class="btn primary block" type="submit">Log in</button></form></div></div>';
     $('#f').onsubmit = async e => {
       e.preventDefault();
       const f = e.target;
+      const btn = $('button[type=submit]', f); btn.disabled = true;
       try {
         const s = await Data.login(f.u.value, f.p.value);
         location.hash = s.role === 'cook' ? '#/kitchen' : '#/admin';
       } catch (err) {
         $('#err').innerHTML = '<div class="error">' + esc(err.message) + '</div>';
+        btn.disabled = false;
       }
     };
   }
@@ -336,14 +501,14 @@
   /* ===================================================================== */
   async function viewCustomer(table) {
     if (!(table >= 1 && table <= TABLE_COUNT)) { location.hash = '#/'; return; }
-    let menu = [];
+    let menu = [], lastMenu = '';
     const cart = {};
     let cat = 'All', q = '';
     let alive = true;
 
     app.innerHTML =
-      '<div class="table-head"><div><div class="tnum">Table ' + table + '</div><p>Choose what you’d like. We’ll start cooking as soon as you send the order.</p></div>' +
-      '<a class="btn ghost" style="color:#eef2ea;border-color:rgba(255,255,255,.3)" href="#/">Change table</a></div>' +
+      '<div class="table-head"><div class="th-art">' + tableSvg(table, '#e9d9b8') + '</div><div class="th-text"><div class="tnum">Table ' + table + '</div><p>Choose what you’d like. We start cooking as soon as you send the order.</p></div>' +
+      '<a class="btn ghost-light" href="#/">Change table</a></div>' +
       '<div class="toolbar"><div class="chips" id="chips" role="tablist"></div>' +
       '<input class="search" id="q" type="search" placeholder="Search the menu" aria-label="Search the menu"></div>' +
       '<div class="shop"><div class="grid" id="grid"></div>' +
@@ -355,8 +520,11 @@
       '<button class="cartbar" id="cartbar"></button>';
 
     async function loadMenu() {
-      menu = await Data.menu();
-      Object.keys(cart).forEach(id => { const it = menu.find(m => m.id === id); if (!it || !it.available) delete cart[id]; });
+      const m = await Data.menu();
+      const sig = JSON.stringify(m);
+      if (sig === lastMenu) return;
+      lastMenu = sig; menu = m;
+      Object.keys(cart).forEach(id => { const it = menu.find(x => x.id === id); if (!it || !it.available) delete cart[id]; });
       renderChips(); renderGrid(); renderCart();
     }
     function renderChips() {
@@ -377,7 +545,7 @@
           : '<div class="top"><div class="icon" aria-hidden="true">' + esc(m.icon) + '</div><div><h3>' + esc(m.name) + '</h3></div></div>';
         return '<article class="dish' + (m.available ? '' : ' sold') + '">' + photo + head + '<p class="desc">' + esc(m.description) + '</p>' +
           '<div class="foot"><span class="price">' + money(m.price) + '</span>' + ctl + '</div></article>';
-      }).join('') : '<p class="empty">Nothing matches your search.</p>';
+      }).join('') : '<p class="empty">' + (menu.length ? 'Nothing matches your search.' : 'The menu is being prepared. Please ask your server.') + '</p>';
     }
     function renderCart() {
       const ids = Object.keys(cart);
@@ -394,17 +562,17 @@
       bar.innerHTML = '<span>' + count + ' item' + (count === 1 ? '' : 's') + '</span><span>View order · ' + money(total) + '</span>';
     }
     function renderTrack(orders) {
-      const list = orders.slice().sort((a, b) => b.id - a.id);
+      const list = orders.slice().sort((a, b) => b.createdAt - a.createdAt);
       if (!list.length) { $('#track').innerHTML = '<p class="empty">No orders yet.</p>'; return; }
       $('#track').innerHTML = list.map(o => {
         const idx = FLOW.indexOf(o.status);
         const steps = o.status === 'CANCELLED' ? '<p class="empty">This order was cancelled. Please ask your server.</p>' :
           '<div class="steps">' + FLOW.map((s, i) => '<div class="' + (i < idx ? 'done' : i === idx ? 'now' : '') + '">' + STATUS_LABEL[s] + '</div>').join('') + '</div>';
-        return '<div class="track-card"><header><b>Order #' + o.id + '</b><span class="when">' + ago(o.createdAt) + ' · ' + money(o.total) + '</span></header>' +
+        return '<div class="track-card"><header><b>Order #' + esc(shortId(o.id)) + '</b><span class="when">' + ago(o.createdAt) + ' · ' + money(o.total) + '</span></header>' +
           '<div>' + o.items.map(l => l.qty + '× ' + esc(l.name)).join(', ') + '</div>' + steps + '</div>';
       }).join('');
     }
-    async function refreshTrack() { try { renderTrack(await Data.tableOrders(table)); } catch (e) { /* offline */ } }
+    async function refreshTrack() { try { if (alive) renderTrack(await Data.tableOrders(table)); } catch (e) { /* offline */ } }
 
     $('#chips').onclick = e => { const b = e.target.closest('[data-cat]'); if (b) { cat = b.dataset.cat; renderChips(); renderGrid(); } };
     $('#q').oninput = e => { q = e.target.value.trim().toLowerCase(); renderGrid(); };
@@ -422,16 +590,17 @@
         const o = await Data.placeOrder(table, cart, $('#note').value);
         Object.keys(cart).forEach(k => delete cart[k]);
         $('#note').value = '';
-        toast('Order #' + o.id + ' sent to the kitchen for Table ' + table + '.');
-        renderGrid(); renderCart(); refreshTrack();
+        toast('Order sent to the kitchen for Table ' + table + '.');
+        renderGrid(); renderCart(); await refreshTrack();
         $('#track').scrollIntoView({ behavior: 'smooth' });
       } catch (err) { toast(err.message, 'bad'); }
       btn.textContent = 'Send order to kitchen'; renderCart();
     };
 
-    const off = Data.onChange(() => { if (alive) { loadMenu(); refreshTrack(); } });
-    const timer = setInterval(refreshTrack, 3000);
-    cleanup = () => { alive = false; off(); clearInterval(timer); };
+    const off = Data.onChange(() => { if (alive) { loadMenu().catch(() => {}); refreshTrack(); } });
+    const trackTimer = setInterval(refreshTrack, 3000);
+    const menuTimer = setInterval(() => loadMenu().catch(() => {}), 20000);
+    cleanup = () => { alive = false; off(); clearInterval(trackTimer); clearInterval(menuTimer); };
     try { await loadMenu(); await refreshTrack(); } catch (e) { toast('Could not load the menu: ' + e.message, 'bad'); }
   }
 
@@ -439,14 +608,13 @@
   /*  KITCHEN SCREEN (cook)                                                 */
   /* ===================================================================== */
   async function viewKitchen() {
-    let known = null;          // ids of orders we have already seen
-    let fresh = new Set();     // ids that arrived while this page was open
-    let sound = true;
-    let alive = true;
+    let known = null, current = [];
+    const fresh = new Set();
+    let sound = true, alive = true, failing = false;
     const baseTitle = document.title;
 
     app.innerHTML =
-      '<div class="page-head"><div><h1>Kitchen</h1><p class="section-sub" style="margin:0"><span class="live-dot"></span>Live — new orders appear here with the table number.</p></div>' +
+      '<div class="page-head"><div><h1>Kitchen</h1><p class="section-sub" style="margin:0"><span class="live-dot"></span>Live. New orders appear here with the table number.</p></div>' +
       '<div style="display:flex;gap:8px"><button class="btn ghost" id="snd">🔔 Sound on</button></div></div>' +
       '<div class="board"><section class="col"><h2>New <span class="count" id="c1">0</span></h2><div id="b1"></div></section>' +
       '<section class="col"><h2>Cooking <span class="count" id="c2">0</span></h2><div id="b2"></div></section>' +
@@ -455,20 +623,22 @@
     function ticket(o) {
       const next = { NEW: 'Start cooking', COOKING: 'Mark ready', READY: 'Served' }[o.status];
       return '<div class="ticket ' + o.status.toLowerCase() + (fresh.has(o.id) ? ' fresh' : '') + '">' +
-        '<header><span class="tno">Table ' + o.table + '</span><span class="when">#' + o.id + ' · ' + ago(o.createdAt) + '</span></header>' +
+        '<header><span class="tno">Table ' + o.table + '</span><span class="when">#' + esc(shortId(o.id)) + ' · ' + ago(o.createdAt) + '</span></header>' +
         '<ul>' + o.items.map(l => '<li><b>' + l.qty + '×</b> ' + esc(l.name) + '</li>').join('') + '</ul>' +
         (o.note ? '<div class="note">📝 ' + esc(o.note) + '</div>' : '') +
-        '<div class="actions"><button class="btn small primary" data-act="next" data-id="' + o.id + '">' + next + '</button>' +
-        (o.status === 'NEW' ? '<button class="btn small ghost" data-act="cancel" data-id="' + o.id + '">Cancel</button>' : '') + '</div></div>';
+        '<div class="actions"><button class="btn small primary" data-act="next" data-id="' + esc(o.id) + '">' + next + '</button>' +
+        (o.status === 'NEW' ? '<button class="btn small ghost" data-act="cancel" data-id="' + esc(o.id) + '">Cancel</button>' : '') + '</div></div>';
     }
     async function load() {
       let all;
-      try { all = await Data.orders(); } catch (e) { toast(e.message, 'bad'); return; }
+      try { all = await Data.orders(); failing = false; }
+      catch (e) { if (!failing) toast(e.message, 'bad'); failing = true; return; }
       if (!alive) return;
+      current = all;
       if (known) {
         all.filter(o => !known.has(o.id) && o.status === 'NEW').forEach(o => {
           fresh.add(o.id);
-          toast('🔔 New order — Table ' + o.table, null, true);
+          toast('🔔 New order: Table ' + o.table, null, true);
           if (sound) beep();
         });
       }
@@ -484,18 +654,18 @@
     }
     app.onclick = async e => {
       const b = e.target.closest('[data-act]'); if (!b || !$('.board')) return;
-      const id = parseInt(b.dataset.id, 10);
-      const all = await Data.orders(); const o = all.find(x => x.id === id); if (!o) return;
+      const o = current.find(x => String(x.id) === b.dataset.id); if (!o) return;
       const to = b.dataset.act === 'cancel' ? 'CANCELLED' : FLOW[FLOW.indexOf(o.status) + 1];
-      try { await Data.setStatus(id, to); fresh.delete(id); } catch (err) { toast(err.message, 'bad'); }
+      if (!to) return;
+      try { await Data.setStatus(o.id, to); fresh.delete(o.id); } catch (err) { toast(err.message, 'bad'); }
     };
     $('#snd').onclick = () => {
       sound = !sound; $('#snd').textContent = sound ? '🔔 Sound on' : '🔕 Sound off';
-      if (sound) beep(); // also lets the browser allow sound
+      if (sound) beep();
     };
 
     const off = Data.onChange(load);
-    const timer = setInterval(load, 5000);
+    const timer = setInterval(load, 4000);
     cleanup = () => { alive = false; off(); clearInterval(timer); app.onclick = null; document.title = baseTitle; };
     await load();
   }
@@ -508,7 +678,7 @@
     const isManager = Data.session.role === 'manager';
     app.innerHTML =
       '<div class="page-head"><h1>Edit menu</h1><div style="display:flex;gap:8px;flex-wrap:wrap">' +
-      (isManager && !Data.live ? '<button class="btn ghost" id="reset">Reset demo data</button>' : '') +
+      (isManager && Data.mode === 'local' ? '<button class="btn ghost" id="reset">Reset test data</button>' : '') +
       '<button class="btn primary" id="add">+ Add dish</button></div></div>' +
       (isManager ? '<div class="stats" id="stats"></div>' : '') +
       '<div class="table-wrap"><table class="items"><thead><tr><th>Dish</th><th>Category</th><th>Price</th><th>On menu</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>';
@@ -516,6 +686,7 @@
     let menu = [];
     async function load() {
       menu = await Data.menu();
+      if (!alive) return;
       $('#rows').innerHTML = menu.length ? menu.map(m =>
         '<tr><td><div class="dishcell">' +
         (m.image ? '<img class="thumb" src="' + esc(m.image) + '" alt="">' : '<span class="thumb ph" aria-hidden="true">' + esc(m.icon) + '</span>') +
@@ -524,9 +695,13 @@
         '<td><button class="switch' + (m.available ? ' on' : '') + '" data-act="toggle" data-id="' + esc(m.id) + '" role="switch" aria-checked="' + m.available + '"><i></i>' + (m.available ? 'Available' : 'Sold out') + '</button></td>' +
         '<td><div class="actions"><button class="btn small ghost" data-act="edit" data-id="' + esc(m.id) + '">Edit</button>' +
         '<button class="btn small danger" data-act="del" data-id="' + esc(m.id) + '">Delete</button></div></td></tr>'
-      ).join('') : '<tr><td colspan="5" class="empty" style="padding:20px">The menu is empty. Add your first dish.</td></tr>';
+      ).join('') : '<tr><td colspan="5" class="empty" style="padding:20px">The menu is empty. Add your first dish' +
+        (Data.canSeed() ? ' or <button class="btn small" id="seed">Add sample dishes</button>' : '') + '.</td></tr>';
+      const seed = $('#seed');
+      if (seed) seed.onclick = async () => { seed.disabled = true; try { await Data.seedMenu(); toast('Sample dishes added.'); } catch (err) { toast(err.message, 'bad'); seed.disabled = false; } };
       if (isManager) {
-        const orders = await Data.orders();
+        let orders = [];
+        try { orders = await Data.orders(); } catch (e) { /* stats stay empty */ }
         const today = new Date(); today.setHours(0, 0, 0, 0);
         const t = orders.filter(o => o.createdAt >= today.getTime() && o.status !== 'CANCELLED');
         $('#stats').innerHTML =
@@ -563,9 +738,8 @@
       o.onclick = e => { if (e.target === o) close(); };
       $('input[name=name]', o).focus();
 
-      // ---- photo picker ----
       const oldImage = it.image || '';
-      let newImage = '';      // JPEG data URL of a freshly chosen photo
+      let newImage = '';
       let removeImage = false;
       const showPreview = () => {
         const src = newImage || (removeImage ? '' : oldImage);
@@ -590,11 +764,12 @@
         e.preventDefault();
         const f = e.target;
         const data = {
-          id: item ? item.id : undefined, name: f.name.value.trim(), category: f.category.value.trim(),
+          id: item ? item.id : undefined, sort: item ? item.sort : undefined,
+          name: f.name.value.trim(), category: f.category.value.trim(),
           price: parseFloat(f.price.value), icon: f.icon.value.trim() || '🍽️',
           description: f.description.value.trim(), available: f.available.checked,
-          image: newImage || (removeImage ? '' : oldImage),            // used in Preview mode
-          imageData: newImage || undefined,                           // used by the Java server
+          image: newImage || (removeImage ? '' : oldImage),      // Firebase and this-browser modes
+          imageData: newImage || undefined,                     // Java server
           removeImage: removeImage && !newImage
         };
         try { await Data.saveItem(data); close(); toast('Saved “' + data.name + '”.'); }
@@ -604,7 +779,7 @@
 
     $('#add').onclick = () => openForm(null);
     const reset = $('#reset');
-    if (reset) reset.onclick = () => { if (confirm('Reset the menu and delete all demo orders?')) { Data.resetDemo(); toast('Demo data reset.'); } };
+    if (reset) reset.onclick = () => { if (confirm('Reset the menu and delete all test orders?')) { Data.resetLocal(); toast('Test data reset.'); } };
     $('#rows').onclick = async e => {
       const b = e.target.closest('[data-act]'); if (!b) return;
       const m = menu.find(x => x.id === b.dataset.id); if (!m) return;
@@ -615,9 +790,9 @@
       } catch (err) { toast(err.message, 'bad'); }
     };
 
-    const off = Data.onChange(() => { if (alive) load(); });
+    const off = Data.onChange(() => { if (alive) load().catch(() => {}); });
     cleanup = () => { alive = false; off(); };
-    await load();
+    try { await load(); } catch (err) { toast('Could not load the menu: ' + err.message, 'bad'); }
   }
 
   /* ===================================================================== */
