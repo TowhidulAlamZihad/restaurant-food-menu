@@ -12,7 +12,7 @@
   const CFG = window.RESTAURANT_CONFIG || {};
   const FB = CFG.firebase || {};
   const NAME = CFG.name || 'FOOD MENU';
-  const CURRENCY = CFG.currency || '$';
+  const CURRENCY = CFG.currency || '৳';
   const TABLE_COUNT = CFG.tables || 12;
 
   const FLOW = ['NEW', 'COOKING', 'READY', 'SERVED'];
