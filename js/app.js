@@ -11,7 +11,7 @@
   /* ------------------------------ settings ------------------------------ */
   const CFG = window.RESTAURANT_CONFIG || {};
   const FB = CFG.firebase || {};
-  const NAME = CFG.name || 'Table Menu';
+  const NAME = CFG.name || 'FOOD MENU';
   const CURRENCY = CFG.currency || '$';
   const TABLE_COUNT = CFG.tables || 12;
 
