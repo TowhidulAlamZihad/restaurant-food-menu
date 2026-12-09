@@ -2,8 +2,8 @@
    RESTAURANT SETTINGS  -  the only file you need to edit
    ===================================================================== */
 window.RESTAURANT_CONFIG = {
-  name: 'Table Menu',      // restaurant name shown at the top
-  currency: '$',           // currency symbol
+  name: 'FOOD MENU',      // restaurant name shown at the top
+  currency: '৳',           // currency symbol
   tables: 12,              // number of tables
 
   // Online database (Firebase). Without these two values orders stay on one device only.
