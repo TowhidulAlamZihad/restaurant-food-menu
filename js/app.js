@@ -433,7 +433,7 @@
       seats += '<a class="seat" href="#/table/' + i + '" aria-label="Open the menu for table ' + i + '">' + tableSvg(i) + '<span>Table ' + i + '</span></a>';
     }
     app.innerHTML =
-      '<section class="hero"><div class="hero-text"><p class="eyebrow">Welcome to ' + esc(NAME) + '</p>' +
+      '<section class="hero"><div class="hero-text"><p class="eyebrow">Welcome to our Restaurant'</p>' +
       '<h1>Pick your table. Order from your seat.</h1>' +
       '<p>Browse the menu on your own table’s screen, send your order in one tap, and watch it move from the kitchen to your table.</p>' +
       '<div class="cta"><a class="btn primary" href="#tables" id="goTables">Choose your table</a><a class="btn ghost-light" href="#/login">Staff login</a></div></div>' +
