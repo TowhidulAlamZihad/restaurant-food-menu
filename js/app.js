@@ -17,7 +17,6 @@
 
   const FLOW = ['NEW', 'COOKING', 'READY', 'SERVED'];
   const STATUS_LABEL = { NEW: 'Received', COOKING: 'Cooking', READY: 'Ready to serve', SERVED: 'Served', CANCELLED: 'Cancelled' };
-  const LOCAL_USERS = { manager: { pass: 'manager123', role: 'manager' }, cook: { pass: 'cook123', role: 'cook' } };
   const SEED = [
     ['m1', 'Crispy Calamari', 'Starters', 8.5, '🦑', 'Lightly fried squid rings with lemon aioli.'],
     ['m2', 'Tomato Bruschetta', 'Starters', 6, '🍅', 'Grilled bread, ripe tomato, basil and olive oil.'],
